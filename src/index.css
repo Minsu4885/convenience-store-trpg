@@ -78,6 +78,11 @@
     @apply border-amber-300/40 bg-gradient-to-r from-amber-500/10 via-amber-400/5 to-transparent hover:border-amber-300/80 hover:from-amber-400/20;
   }
 
+  /* 관찰 단서 인라인 하이라이트 — 은은한 붉은 광채 */
+  .clue-glow {
+    animation: clue-breathe 3.2s ease-in-out infinite;
+  }
+
   .noise::after {
     content: '';
     position: absolute;
@@ -104,6 +109,15 @@
 }
 
 @layer utilities {
+  @keyframes clue-breathe {
+    0%, 100% {
+      text-shadow: 0 0 6px rgba(239, 68, 68, 0.5), 0 0 18px rgba(220, 38, 38, 0.3);
+    }
+    50% {
+      text-shadow: 0 0 10px rgba(248, 113, 113, 0.75), 0 0 28px rgba(220, 38, 38, 0.5);
+    }
+  }
+
   .text-balance {
     text-wrap: balance;
   }

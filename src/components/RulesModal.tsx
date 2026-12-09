@@ -1,17 +1,26 @@
 import { useEffect } from 'react';
-import {
-  NIGHT_SHIFT_RULES,
-  RULES_NOTE_SUBTITLE,
-  RULES_NOTE_TITLE,
-} from '../game/data';
+import { RULES_NOTE_SUBTITLE, RULES_NOTE_TITLE } from '../game/data';
+import type { RuleEntry } from '../game/codex';
 
 interface RulesModalProps {
   open: boolean;
   onClose: () => void;
+  entries: RuleEntry[];
+  unlockedCount: number;
+  totalCount: number;
+  /** 수칙 기록 초기화 (테스트/리셋용) */
+  onReset: () => void;
 }
 
-/** 심야 근무 수칙 메모장 모달 */
-export default function RulesModal({ open, onClose }: RulesModalProps) {
+/** 심야 근무 수칙 메모장 모달 — 점진적 해금 도감 */
+export default function RulesModal({
+  open,
+  onClose,
+  entries,
+  unlockedCount,
+  totalCount,
+  onReset,
+}: RulesModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -22,6 +31,8 @@ export default function RulesModal({ open, onClose }: RulesModalProps) {
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const pct = Math.round((unlockedCount / totalCount) * 100);
 
   return (
     <div
@@ -35,7 +46,7 @@ export default function RulesModal({ open, onClose }: RulesModalProps) {
         onClick={onClose}
       />
 
-      <div className="relative z-10 max-h-[86vh] w-full max-w-lg animate-slide-in overflow-hidden rounded-2xl border border-amber-200/20 bg-[#0a1417] shadow-[0_30px_80px_-20px_rgba(0,0,0,0.95)]">
+      <div className="relative z-10 flex max-h-[88vh] w-full max-w-lg animate-slide-in flex-col overflow-hidden rounded-2xl border border-amber-200/20 bg-[#0a1417] shadow-[0_30px_80px_-20px_rgba(0,0,0,0.95)]">
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_0%,rgba(95,242,208,0.1),transparent_60%)]" />
 
         <div className="relative border-b border-amber-200/10 px-6 pb-4 pt-5">
@@ -51,38 +62,62 @@ export default function RulesModal({ open, onClose }: RulesModalProps) {
             </div>
             <button
               onClick={onClose}
-              className="rounded-lg border border-white/10 px-2.5 py-1.5 font-mono text-xs text-slate-300 transition hover:border-rose-300/40 hover:text-rose-200"
+              className="shrink-0 rounded-lg border border-white/10 px-2.5 py-1.5 font-mono text-xs text-slate-300 transition hover:border-rose-300/40 hover:text-rose-200"
               aria-label="닫기"
             >
               ESC ✕
             </button>
           </div>
+
+          {/* 수집 진행도 */}
+          <div className="mt-3 flex items-center gap-2.5">
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/60 ring-1 ring-inset ring-white/5">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-amber-500/70 via-amber-300 to-amber-200 transition-all duration-700"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <span className="font-mono text-[10px] tabular-nums text-amber-200/70">
+              해금 {unlockedCount} / {totalCount}
+            </span>
+          </div>
         </div>
 
-        <div className="relative max-h-[58vh] overflow-y-auto px-6 py-5">
-          <ol className="space-y-3.5">
-            {NIGHT_SHIFT_RULES.map((rule, i) => (
+        <div className="relative flex-1 overflow-y-auto px-6 py-5">
+          <ol className="space-y-2.5">
+            {entries.map((entry) => (
               <li
-                key={i}
-                className="group relative rounded-lg border-l-2 border-amber-300/30 bg-amber-100/[0.03] py-2 pl-3 pr-2 transition hover:border-amber-300/60 hover:bg-amber-100/[0.06]"
+                key={entry.index}
+                className={`relative rounded-lg border-l-2 py-2 pl-3 pr-2 transition ${
+                  entry.unlocked
+                    ? 'border-amber-300/30 bg-amber-100/[0.03] hover:border-amber-300/60 hover:bg-amber-100/[0.06]'
+                    : 'border-white/10 bg-white/[0.015]'
+                }`}
               >
-                <span className="mr-1.5 font-mono text-[10px] text-amber-300/50">
-                  {String(i + 1).padStart(2, '0')}
-                </span>
-                <span className="font-serif text-[13.5px] leading-relaxed text-amber-50/85">
-                  {rule.replace(/^\d+\.\s*/, '')}
-                </span>
+                <div className="flex items-start gap-1.5">
+                  <span
+                    className={`mt-[1px] font-mono text-[10px] ${
+                      entry.unlocked ? 'text-amber-300/50' : 'text-slate-600'
+                    }`}
+                  >
+                    {String(entry.index + 1).padStart(2, '0')}
+                  </span>
+                  {entry.unlocked ? (
+                    <span className="font-serif text-[13.5px] leading-relaxed text-amber-50/85">
+                      {entry.text}
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1.5 font-serif text-[13px] italic leading-relaxed text-slate-600">
+                      <span aria-hidden className="not-italic text-slate-600">
+                        🔒
+                      </span>
+                      {entry.text}
+                    </span>
+                  )}
+                </div>
               </li>
             ))}
           </ol>
-
-          <div className="mt-6 rounded-lg border border-white/5 bg-black/30 p-3">
-            <p className="font-mono text-[10px] leading-relaxed text-slate-500">
-              * 이 수칙들은 <span className="text-slate-400">src/game/data.ts</span>의{' '}
-              <span className="text-fluor-400/80">NIGHT_SHIFT_RULES</span> 배열에서 수정할 수
-              있습니다.
-            </p>
-          </div>
         </div>
 
         <div className="relative border-t border-amber-200/10 px-6 py-3.5">
@@ -92,6 +127,15 @@ export default function RulesModal({ open, onClose }: RulesModalProps) {
           >
             메모를 접는다
           </button>
+          <div className="mt-2 flex justify-end">
+            <button
+              onClick={onReset}
+              className="font-mono text-[9.5px] text-slate-600 underline decoration-slate-700 underline-offset-2 transition hover:text-slate-400 hover:decoration-slate-500"
+              title="저장된 수칙 해금 기록을 모두 지웁니다"
+            >
+              [수칙 기록 초기화]
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -5,6 +5,7 @@ import { rollD20 } from '../game/engine';
 
 interface DiceRollProps {
   stat: StatKey;
+  /** 내부 판정용 목표치 (화면에 수치로 노출하지 않음) */
   target: number;
   difficultyLabel: string;
   /** 애니메이션이 끝나고 최종 눈금을 확정할 때 호출 */
@@ -139,7 +140,7 @@ export default function DiceRoll({
             {crit ? '★ CRITICAL SUCCESS ★' : critFail ? '✕ CRITICAL FAILURE ✕' : success ? 'SUCCESS' : 'FAILURE'}
           </p>
           <p className="mt-1 font-mono text-[10px] text-slate-500">
-            {face} vs 목표 {target} — {success ? '성공' : '실패'} (스탯 보정 없음)
+            {face} — {success ? '성공' : '실패'} (스탯 보정 없음)
           </p>
         </div>
       )}
