@@ -6,9 +6,11 @@
 // ============================================================================
 
 import {
+  DEFAULT_UNLOCKED_RULES,
   DIFFICULTY,
   ENDINGS,
   EVENTS,
+  EVENT_BY_ID,
   MAINTENANCE_MINUTES,
   MAINTENANCE_OPTIONS,
 } from './data';
@@ -18,13 +20,13 @@ import type {
   Effects,
   Ending,
   EndingKind,
-  EventTier,
   GameEvent,
   GameState,
   LogEntry,
   MaintenanceChoice,
   RollResult,
   StatKey,
+  TextSegment,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -40,8 +42,13 @@ export const EXP_PER_LEVEL = 3;
 export const DEFAULT_HP = 10;
 export const DEFAULT_SAN = 10;
 export const SPECIAL_HIT_RECOVERY_SAN = 1;
-export const GENERAL_SUCCESS_SAN_COST = 1;
-export const FAIL_HP_DAMAGE = 1; // 체력 피해는 스탯과 무관하게 1 고정
+/** 특수 선택지 등장 확률: 5% + (스탯 × 8%), 최대 85% */
+export const SPECIAL_BASE_CHANCE = 5;
+export const SPECIAL_PER_STAT = 8;
+export const SPECIAL_MAX_CHANCE = 85;
+
+/** 관찰 단서 자동 포착 기준 스탯 */
+export const CLUE_AUTO_THRESHOLD = 3;
 
 // ---------------------------------------------------------------------------
 // 1. 시간 유틸
@@ -100,17 +107,15 @@ export function resolveCheck(
   };
 }
 
-/** 난이도별 성공 확률(%) — UI 참고 표시용 */
-export function difficultyPercent(difficulty: Difficulty): number {
-  return Math.round(((21 - difficulty.target) / 20) * 100);
-}
-
 // ---------------------------------------------------------------------------
 // 3. 특수 선택지 등장 확률
-//    공식: 10% + (스탯 수치 × 15%), 최대 100%
+//    공식: 5% + (스탯 수치 × 8%), 최대 85%
 // ---------------------------------------------------------------------------
 export function specialChoiceChance(statValue: number): number {
-  return Math.min(100, 10 + statValue * 15);
+  return Math.min(
+    SPECIAL_MAX_CHANCE,
+    SPECIAL_BASE_CHANCE + Math.max(0, statValue) * SPECIAL_PER_STAT,
+  );
 }
 
 export function rollSpecial(
@@ -122,40 +127,110 @@ export function rollSpecial(
 }
 
 // ---------------------------------------------------------------------------
-// 4. 이벤트 선택 (중복 없이, 난이도 톤에 맞춰)
+// 4. 이벤트 선택 — 중복 없이 셔플된 18개를 순서대로 진행
 // ---------------------------------------------------------------------------
-/** 턴이 진행될수록 어두운 이벤트가 섞이도록 가중치를 준다 */
-export function tierForTurn(turn: number): EventTier {
-  if (turn >= 15) return 'nightmare';
-  if (turn >= 11) return 'dark';
-  if (turn >= 6) return 'normal';
-  return 'mild';
+/** Fisher-Yates 셔플 (원본 불변) */
+export function shuffle<T>(items: T[], rng: () => number = Math.random): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
 }
 
-export function pickEventId(
-  state: GameState,
-  rng: () => number = Math.random,
-): string {
-  const remaining = EVENTS.filter((e) => !state.seenEventIds.includes(e.id));
-  const pool = remaining.length > 0 ? remaining : EVENTS;
-  const index = Math.floor(rng() * pool.length);
-  return pool[Math.min(index, pool.length - 1)].id;
+/**
+ * 이번 판에서 진행할 이벤트 큐를 만듭니다.
+ * 전체 이벤트 풀에서 중복 없이 18개를 무작위 추출합니다.
+ * 풀에 18개 미만이면 있는 만큼만, 18개를 넘으면 무작위 18개만 뽑습니다.
+ */
+export function buildRunQueue(rng: () => number = Math.random): string[] {
+  const shuffled = shuffle(EVENTS, rng);
+  return shuffled.slice(0, Math.min(MAX_TURN, shuffled.length)).map((e) => e.id);
 }
 
 export function getEvent(id: string | null): GameEvent | null {
   if (!id) return null;
-  return EVENTS.find((e) => e.id === id) ?? null;
+  return EVENT_BY_ID[id] ?? null;
 }
 
 // ---------------------------------------------------------------------------
-// 5. 관찰 단서 노출 규칙
+// 5. 본문 [[단서]] 파싱 — 관찰 스탯에 따른 인라인 강조
 // ---------------------------------------------------------------------------
+const CLUE_RE = /\[\[([^\]]+)\]\]/g;
+
+/** 본문을 조각으로 나눕니다. clue=true 인 조각이 강조 대상입니다. */
+export function parseClueSegments(text: string): TextSegment[] {
+  const segments: TextSegment[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  CLUE_RE.lastIndex = 0;
+  while ((match = CLUE_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, match.index), clue: false });
+    }
+    segments.push({ text: match[1], clue: true });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex), clue: false });
+  }
+  return segments;
+}
+
+/** 마커만 제거한 평문 (타자기 애니메이션 글자 수 계산용) */
+export function stripClueMarkers(text: string): string {
+  return text.replace(CLUE_RE, (_, inner: string) => inner);
+}
+
+/** 관찰 스탯으로 단서가 자동 공개되는지 */
 export function isClueAutoRevealed(observation: number): boolean {
-  return observation >= 3;
+  return observation >= CLUE_AUTO_THRESHOLD;
+}
+
+/**
+ * 이벤트 본문에서 특정 시점에 붉게 빛나야 하는 단서 문구 목록.
+ * - 관찰 3 이상: 이벤트 등장 즉시 모두 공개
+ * - 관찰 0~2: [관찰] 판정 성공(clueRevealed) 시 공개
+ */
+export function activeClues(
+  event: GameEvent | null,
+  observation: number,
+  clueRevealed: boolean,
+): Set<string> {
+  if (!event || event.calm) return new Set();
+  if (!isClueAutoRevealed(observation) && !clueRevealed) return new Set();
+  const out = new Set<string>();
+  for (const seg of parseClueSegments(event.description)) {
+    if (seg.clue) out.add(seg.text);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
-// 6. 초기 상태 / 캐릭터 설정
+// 6. 행동 성격에 따른 소모 자원
+//    육체적(대응) → HP / 정신적(관찰·화술) → SAN
+// ---------------------------------------------------------------------------
+export type CostResource = 'hp' | 'san';
+
+/** 이 스탯의 행동이 소모/피해 입는 자원 */
+export function costResourceOf(stat: StatKey | undefined): CostResource {
+  return stat === 'response' ? 'hp' : 'san';
+}
+
+export const GAUGE_KO: Record<CostResource, string> = { hp: '체력', san: '정신력' };
+
+/** 성공 시 소모량 (긴장 비용) */
+export const SUCCESS_COST = 1;
+/** 실패 시 기본 피해량 */
+export const FAIL_COST = 1;
+/** 크리티컬 실패 시 추가 피해량 */
+export const CRIT_FAIL_EXTRA = 1;
+/** 크리티컬 성공 시 회복량 */
+export const CRIT_HEAL = 1;
+
+// ---------------------------------------------------------------------------
+// 7. 초기 상태 / 캐릭터 설정
 // ---------------------------------------------------------------------------
 export function createInitialState(): GameState {
   return {
@@ -168,6 +243,8 @@ export function createInitialState(): GameState {
     maxSan: DEFAULT_SAN,
     stats: { observation: BASE_STAT, response: BASE_STAT, persuasion: BASE_STAT },
     exp: { observation: 0, response: 0, persuasion: 0 },
+    runQueue: [],
+    queueIndex: 0,
     currentEventId: null,
     clueRevealed: false,
     availableSpecial: { response: false, persuasion: false },
@@ -177,7 +254,6 @@ export function createInitialState(): GameState {
     resultNarrative: null,
     resolvedEvents: [],
     ending: null,
-    seenEventIds: [],
     totals: {
       successes: 0,
       failures: 0,
@@ -224,7 +300,7 @@ export function remainingBonusPoints(alloc: Record<StatKey, number>): number {
 }
 
 // ---------------------------------------------------------------------------
-// 7. 상태 게이지 / 스탯 적용
+// 8. 상태 게이지 / 스탯 적용
 // ---------------------------------------------------------------------------
 export function clampGauges(state: GameState): GameState {
   return {
@@ -234,9 +310,14 @@ export function clampGauges(state: GameState): GameState {
   };
 }
 
+const STAT_KO: Record<StatKey, string> = {
+  observation: '관찰',
+  response: '대응',
+  persuasion: '화술',
+};
+
 /**
  * 스탯 실전 경험치를 누적하고, 3회 도달 시 +1 성장.
- * 성장한 스탯 목록을 반환합니다.
  */
 export function gainStatExp(
   state: GameState,
@@ -263,41 +344,64 @@ export function gainStatExp(
   };
 }
 
+function levelLogs(leveled: StatKey[]): LogEntry[] {
+  return leveled.map((s) => ({
+    id: -1,
+    at: Date.now(),
+    tone: 'level' as const,
+    message: `실전을 겪으며 ${STAT_KO[s]} 능력이 상승했다! (${STAT_KO[s]} +1)`,
+  }));
+}
+
 // ---------------------------------------------------------------------------
-// 8. 이벤트 시작
+// 9. 이벤트 시작
 // ---------------------------------------------------------------------------
 export function beginEvent(
   state: GameState,
   rng: () => number = Math.random,
 ): GameState {
-  const eventId = pickEventId(state, rng);
-  const specials = {
-    response: rollSpecial(state.stats.response, rng),
-    persuasion: rollSpecial(state.stats.persuasion, rng),
-  };
+  // 큐가 없으면 새로 뽑는다 (게임 시작 시점)
+  const runQueue = state.runQueue.length > 0 ? state.runQueue : buildRunQueue(rng);
+  const queueIndex = state.runQueue.length > 0 ? state.queueIndex : 0;
+
+  let eventId = runQueue[queueIndex];
+  // 풀 고갈 안전장치
+  if (!eventId) {
+    const fallback = shuffle(EVENTS, rng)[0];
+    eventId = fallback.id;
+  }
+
+  const event = getEvent(eventId);
+  const isCalm = !!event?.calm;
+
+  const specials = isCalm
+    ? { response: false, persuasion: false }
+    : {
+        response: rollSpecial(state.stats.response, rng),
+        persuasion: rollSpecial(state.stats.persuasion, rng),
+      };
+
   return {
     ...state,
     phase: 'event',
+    runQueue,
+    queueIndex,
     currentEventId: eventId,
     clueRevealed: isClueAutoRevealed(state.stats.observation),
     availableSpecial: specials,
     usedChoiceIds: [],
     lastRoll: null,
     resultNarrative: null,
-    seenEventIds: state.seenEventIds.includes(eventId)
-      ? state.seenEventIds
-      : [...state.seenEventIds, eventId],
   };
 }
 
 // ---------------------------------------------------------------------------
-// 9. 판정 적용
+// 10. 판정 적용
 // ---------------------------------------------------------------------------
 interface ApplyCheckArgs {
   state: GameState;
   choice: Choice;
   roll: number;
-  lastLogId: () => number;
 }
 
 /** 일반 판정 선택지 적용 (d20 결과 기반) */
@@ -312,6 +416,9 @@ export function applyGeneralChoice({
   const event = getEvent(state.currentEventId);
   const logs: LogEntry[] = [];
 
+  const resource = costResourceOf(stat);
+  const label = GAUGE_KO[resource];
+
   let hp = state.hp;
   let san = state.san;
   let next: GameState = { ...state };
@@ -324,37 +431,41 @@ export function applyGeneralChoice({
 
   if (success) {
     narrative = choice.successText;
-    // 판정에 성공해도 극심한 긴장으로 SAN 1 소모
-    san -= GENERAL_SUCCESS_SAN_COST;
-    hp += hpDelta;
-    san += sanDelta;
 
     if (isCrit) {
-      hp = Math.min(state.maxHp, hp + 1);
+      // 대성공: 해당 자원 회복, 소모 없음
+      if (resource === 'hp') hp = Math.min(state.maxHp, hp + CRIT_HEAL);
+      else san = Math.min(state.maxSan, san + CRIT_HEAL);
       logs.push({
         id: -1,
         at: Date.now(),
         tone: 'good',
-        message: '★ 대성공! 주사위가 20을 향해 멈췄다. 긴장이 풀리며 체력이 1 회복된다.',
+        message: `★ 대성공! 긴장이 풀리며 ${label}이 1 회복된다.`,
       });
+    } else {
+      // 성공해도 행동 성격에 따라 자원 1 소모
+      if (resource === 'hp') hp -= SUCCESS_COST;
+      else san -= SUCCESS_COST;
     }
 
-    // 실전 경험치
+    hp += hpDelta;
+    san += sanDelta;
+
     const gained = gainStatExp(next, stat, 1);
     next = gained.state;
-    for (const s of gained.leveled) {
-      const label = s === 'observation' ? '관찰' : s === 'response' ? '대응' : '화술';
-      logs.push({
-        id: -1,
-        at: Date.now(),
-        tone: 'level',
-        message: `실전을 겪으며 ${label} 능력이 상승했다! (${label} +1)`,
-      });
-    }
+    logs.push(...levelLogs(gained.leveled));
 
-    // 관찰 판정 성공 시 숨겨진 단서 공개
+    // [관찰] 판정 성공 시 숨겨진 단서 공개
     if (stat === 'observation' && event && !isClueAutoRevealed(state.stats.observation)) {
       revealedClue = true;
+      if (event.hasClue) {
+        logs.push({
+          id: -1,
+          at: Date.now(),
+          tone: 'good',
+          message: '이상 현상의 단서가 드러났다.',
+        });
+      }
     }
 
     next.totals = {
@@ -362,20 +473,26 @@ export function applyGeneralChoice({
       successes: next.totals.successes + 1,
       crits: next.totals.crits + (isCrit ? 1 : 0),
     };
-
-    if (isClueAutoRevealed(state.stats.observation) && stat === 'observation' && event) {
-      narrative += `\n\n${event.clue}`;
-    }
   } else {
     narrative = choice.failText;
-    // 실패: HP 1 고정 피해 + 선택지 추가 피해
-    hp -= FAIL_HP_DAMAGE;
+
+    // 실패: 행동 성격에 맞는 자원 1 피해
+    if (resource === 'hp') hp -= FAIL_COST;
+    else san -= FAIL_COST;
+
+    if (isCritFail) {
+      if (resource === 'hp') hp -= CRIT_FAIL_EXTRA;
+      else san -= CRIT_FAIL_EXTRA;
+      logs.push({
+        id: -1,
+        at: Date.now(),
+        tone: 'bad',
+        message: `✕ 대실패 — ${label}이 1 더 소모되었다.`,
+      });
+    }
+
     hp += hpDelta;
     san += sanDelta;
-    if (isCritFail) {
-      san -= 1;
-    }
-    revealedClue = state.clueRevealed;
 
     next.totals = {
       ...next.totals,
@@ -428,10 +545,10 @@ export function applySpecialChoice({
 }): { state: GameState; result: RollResult; logs: LogEntry[] } {
   const stat = choice.stat ?? 'response';
   const logs: LogEntry[] = [];
+  const event = getEvent(state.currentEventId);
 
-  let next: GameState = { ...state };
-  next = {
-    ...next,
+  let next: GameState = {
+    ...state,
     hp: Math.min(state.maxHp, state.hp),
     san: Math.min(state.maxSan, state.san + SPECIAL_HIT_RECOVERY_SAN),
     usedChoiceIds: [...state.usedChoiceIds, choice.id],
@@ -439,15 +556,7 @@ export function applySpecialChoice({
 
   const gained = gainStatExp(next, stat, 1);
   next = gained.state;
-  for (const s of gained.leveled) {
-    const label = s === 'observation' ? '관찰' : s === 'response' ? '대응' : '화술';
-    logs.push({
-      id: -1,
-      at: Date.now(),
-      tone: 'level',
-      message: `실전을 겪으며 ${label} 능력이 상승했다! (${label} +1)`,
-    });
-  }
+  logs.push(...levelLogs(gained.leveled));
 
   next.totals = {
     ...next.totals,
@@ -455,10 +564,13 @@ export function applySpecialChoice({
     successes: next.totals.successes + 1,
   };
 
+  // 특수 선택지로 상황을 완벽히 넘겼으므로 단서도 함께 파악된 것으로 처리
+  const revealedClue =
+    next.clueRevealed || (!!event?.hasClue && !event.calm ? true : next.clueRevealed);
+  next = { ...next, clueRevealed: revealedClue };
+
   const narrative =
-    choice.specialText ??
-    choice.successText ??
-    '주사위 없이, 완벽하게 위기를 넘겼다.';
+    choice.specialText ?? choice.successText ?? '주사위 없이, 완벽하게 위기를 넘겼다.';
 
   const result: RollResult = {
     stat,
@@ -469,16 +581,68 @@ export function applySpecialChoice({
     deltaHp: next.hp - state.hp,
     deltaSan: next.san - state.san,
     leveledUp: gained.leveled[0] ?? null,
-    revealedClue: next.clueRevealed,
+    revealedClue,
   };
 
   return { state: next, result, logs };
 }
 
+/** 정상 손님 응대 적용 (주사위 없음, 보상 지급) */
+export function applyCalmChoice({
+  state,
+  choice,
+}: {
+  state: GameState;
+  choice: Choice;
+}): { state: GameState; result: RollResult; logs: LogEntry[] } {
+  const event = getEvent(state.currentEventId);
+  const reward = event?.reward ?? { hp: 1, san: 1 };
+  const hp = Math.min(state.maxHp, state.hp + (reward.hp ?? 0));
+  const san = Math.min(state.maxSan, state.san + (reward.san ?? 0));
+
+  const next: GameState = {
+    ...state,
+    hp,
+    san,
+    usedChoiceIds: [...state.usedChoiceIds, choice.id],
+    totals: {
+      ...state.totals,
+      successes: state.totals.successes + 1,
+    },
+  };
+
+  const parts: string[] = [];
+  if (hp - state.hp > 0) parts.push(`체력 +${hp - state.hp}`);
+  if (san - state.san > 0) parts.push(`정신력 +${san - state.san}`);
+
+  const result: RollResult = {
+    stat: choice.stat ?? 'persuasion',
+    roll: 0,
+    target: 0,
+    success: true,
+    text: choice.successText,
+    deltaHp: hp - state.hp,
+    deltaSan: san - state.san,
+    leveledUp: null,
+    revealedClue: false,
+  };
+
+  const logs: LogEntry[] = [];
+  if (parts.length > 0) {
+    logs.push({
+      id: -1,
+      at: Date.now(),
+      tone: 'good',
+      message: `평범한 손님을 잘 응대했다. ${parts.join(', ')} 회복.`,
+    });
+  }
+
+  return { state: next, result, logs };
+}
+
 // ---------------------------------------------------------------------------
-// 10. 턴 진행 / 엔딩 판정
+// 11. 턴 진행 / 엔딩 판정
 // ---------------------------------------------------------------------------
-/** 상태 게이지가 0이면 엔딩으로 전환 */
 export function checkGaugeEnding(state: GameState): Ending | null {
   if (state.san <= 0) return ENDINGS.assimilation;
   if (state.hp <= 0) return ENDINGS.collapse;
@@ -509,7 +673,6 @@ export function advanceAfterResult(
     };
   }
 
-  // 현재 이벤트를 해결한 것으로 기록
   const event = getEvent(state.currentEventId);
   const resolved = event
     ? [
@@ -522,7 +685,6 @@ export function advanceAfterResult(
       ]
     : state.resolvedEvents;
 
-  // 시간 경과
   const minutes = state.minutes + MINUTES_PER_TURN;
   const turn = state.turn;
 
@@ -538,7 +700,6 @@ export function advanceAfterResult(
     };
   }
 
-  // 정각 정비 (01:00 ~ 05:00)
   if (isMaintenanceMinute(minutes)) {
     return {
       ...state,
@@ -547,22 +708,24 @@ export function advanceAfterResult(
       turn: turn + 1,
       resolvedEvents: resolved,
       maintenancePending: true,
+      lastRoll: null,
+      resultNarrative: null,
     };
   }
 
-  // 다음 이벤트
-  const next = beginEvent(
+  // 다음 이벤트: 큐에서 하나 진행
+  return beginEvent(
     {
       ...state,
       minutes,
-      turn,
+      turn: turn + 1,
+      queueIndex: state.queueIndex + 1,
       resolvedEvents: resolved,
       resultNarrative: null,
       lastRoll: null,
     },
     rng,
   );
-  return next;
 }
 
 /** 정비 선택 적용 */
@@ -587,17 +750,11 @@ export function applyMaintenance(
       message = '포스기 멘트를 연습했다. 화술 능력이 상승했다! (화술 +1)';
       break;
     case 'hp-rest':
-      next = {
-        ...next,
-        hp: Math.min(next.maxHp, next.hp + 2),
-      };
+      next = { ...next, hp: Math.min(next.maxHp, next.hp + 2) };
       message = '따뜻한 캔커피를 마시며 휴식했다. 체력이 2 회복되었다. (HP +2)';
       break;
     case 'san-rest':
-      next = {
-        ...next,
-        san: Math.min(next.maxSan, next.san + 2),
-      };
+      next = { ...next, san: Math.min(next.maxSan, next.san + 2) };
       message = '캔커피의 온기를 느끼며 숨을 골랐다. 정신력이 2 회복되었다. (SAN +2)';
       break;
   }
@@ -624,20 +781,28 @@ export function afterMaintenance(
 export const MAINTENANCE_CARDS = MAINTENANCE_OPTIONS;
 
 // ---------------------------------------------------------------------------
-// 11. UI 헬퍼
+// 12. 수칙 해금
 // ---------------------------------------------------------------------------
-export function generalChoicesOf(event: GameEvent): Choice[] {
-  return event.generalChoices;
+/** 이번 판에서 해금할 수칙 인덱스 모으기 (이벤트 무사 통과 기준) */
+export function ruleUnlocksForEvent(event: GameEvent | null): number[] {
+  if (!event) return [];
+  return event.unlocks ?? [];
 }
 
+export const INITIAL_UNLOCKED_RULES = DEFAULT_UNLOCKED_RULES;
+
+// ---------------------------------------------------------------------------
+// 13. UI 헬퍼
+// ---------------------------------------------------------------------------
 export function observationChoiceOf(event: GameEvent): Choice | null {
   return event.generalChoices.find((c) => c.stat === 'observation') ?? null;
 }
 
-/** 관찰 저스탯(0~2)에서 숨겨진 단서가 아직 공개되지 않았는지 */
+/** 관찰 저스탯(0~2)에서 숨겨진 단서를 찾는 [관찰] 행동이 필요한지 */
 export function shouldShowClueAction(state: GameState, event: GameEvent): boolean {
   if (isClueAutoRevealed(state.stats.observation)) return false;
   if (state.clueRevealed) return false;
+  if (!event.hasClue) return false;
   return !!observationChoiceOf(event);
 }
 

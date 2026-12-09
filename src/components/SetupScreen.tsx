@@ -215,7 +215,7 @@ export default function SetupScreen({ onStart }: SetupScreenProps) {
         </div>
 
         <p className="mt-5 text-center font-mono text-[10px] tracking-wider text-slate-600">
-          d20 판정 · 스탯 보정 없음 · 특수 선택지 = 10% + (스탯 × 15%)
+          d20 판정 · 스탯 보정 없음 · 특수 선택지 = 5% + (스탯 × 8%)
         </p>
       </div>
     </div>

@@ -2,26 +2,32 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   END_MINUTES,
   MAX_TURN,
+  activeClues,
   advanceAfterResult,
   afterMaintenance,
+  applyCalmChoice,
   applyGeneralChoice,
   applyMaintenance,
   applySetup,
   applySpecialChoice,
   beginEvent,
+  costResourceOf,
   createInitialState,
   createSeededRng,
-  difficultyPercent,
   formatClock,
   getEvent,
   isClueAutoRevealed,
   minutesToClock,
+  parseClueSegments,
   progressRatio,
   remainingText,
+  ruleUnlocksForEvent,
   shouldShowClueAction,
   specialChoiceChance,
+  stripClueMarkers,
   timeOfNightLabel,
   turnsUntilMaintenance,
+  GAUGE_KO,
 } from './game/engine';
 import type {
   Choice,
@@ -31,6 +37,16 @@ import type {
   StatKey,
 } from './game/types';
 import { STAT_LABEL } from './game/types';
+import {
+  buildRuleEntries,
+  endingUnlocks,
+  loadUnlockedRules,
+  resetUnlockedRules,
+  TOTAL_RULES,
+  unlockRules,
+  unlockedCount as countUnlocked,
+} from './game/codex';
+import { NIGHT_SHIFT_RULES } from './game/data';
 import Gauge from './components/Gauge';
 import StatRow from './components/StatRow';
 import RulesModal from './components/RulesModal';
@@ -66,6 +82,10 @@ export default function App() {
   const [highlightStat, setHighlightStat] = useState<StatKey | null>(null);
   const [justMaintenance, setJustMaintenance] = useState<string | null>(null);
   const [showEnding, setShowEnding] = useState(false);
+  /** 수칙 도감 해금 상태 (localStorage 연동) */
+  const [unlockedRules, setUnlockedRules] = useState<Set<number>>(() =>
+    loadUnlockedRules(),
+  );
 
   const rngRef = useRef<() => number>(() => Math.random());
   const narrativeRef = useRef<HTMLDivElement | null>(null);
@@ -97,6 +117,34 @@ export default function App() {
     return undefined;
   }, [state.phase]);
 
+  // ── 수칙 해금 헬퍼 ─────────────────────────────────────────────────────
+  const grantRules = useCallback((indices: number[]) => {
+    if (indices.length === 0) return;
+    setUnlockedRules((prev) => {
+      const { unlocked, newlyUnlocked } = unlockRules(prev, indices);
+      if (newlyUnlocked.length > 0) {
+        pushLogs(
+          newlyUnlocked.map((i) =>
+            mkLog(
+              `새로운 근무 수칙이 기록되었다 — ${String(i + 1).padStart(2, '0')}. ${
+                NIGHT_SHIFT_RULES[i] ?? ''
+              }`,
+              'level',
+            ),
+          ),
+        );
+      }
+      return newlyUnlocked.length > 0 ? unlocked : prev;
+    });
+  }, [pushLogs]);
+
+  // 엔딩 진입 시 배드엔딩 수칙 해금
+  useEffect(() => {
+    if (state.phase === 'ending' && state.ending) {
+      grantRules(endingUnlocks(state.ending.kind));
+    }
+  }, [state.phase, state.ending, grantRules]);
+
   // 이벤트가 바뀌면 새 시드 RNG
   useEffect(() => {
     if (state.currentEventId) {
@@ -111,10 +159,7 @@ export default function App() {
   };
 
   const handleBeginShift = () => {
-    setState((s) => {
-      const started = beginEvent({ ...s, phase: 'event' }, rngRef.current);
-      return started;
-    });
+    setState((s) => beginEvent({ ...s, phase: 'event' }, rngRef.current));
     pushLogs([mkLog('00:00 — 야간 근무를 시작했다. 자동문이 잠겼다.', 'system')]);
   };
 
@@ -126,7 +171,6 @@ export default function App() {
     setPendingChoice(choice);
     setRolling(true);
     setRollingKey((k) => k + 1);
-    // 주사위 연출 단계로 전환
     setState((s) => ({ ...s, phase: 'rolling', resultNarrative: null }));
   };
 
@@ -136,7 +180,6 @@ export default function App() {
       state,
       choice: pendingChoice,
       roll,
-      lastLogId: () => ++logSeq,
     });
 
     const withResult: GameState = {
@@ -150,9 +193,9 @@ export default function App() {
     setHighlightStat(result.success ? result.stat : null);
     pushLogs([
       mkLog(
-        `${STAT_LABEL[result.stat]} 판정 — d20 ${result.roll} (목표 ${result.target} 이상) → ${
+        `${STAT_LABEL[result.stat]} 판정 — ${
           result.success ? '성공' : '실패'
-        }`,
+        } (${GAUGE_KO[costResourceOf(result.stat)]} 소모/피해)`,
         result.success ? 'good' : 'bad',
       ),
       ...newLogs,
@@ -162,7 +205,7 @@ export default function App() {
 
   const handleSpecial = (choice: Choice) => {
     if (state.phase !== 'event') return;
-    const { state: next, result } = applySpecialChoice({ state, choice });
+    const { state: next, result, logs: newLogs } = applySpecialChoice({ state, choice });
     const withResult: GameState = {
       ...next,
       phase: 'result',
@@ -173,11 +216,31 @@ export default function App() {
     setHighlightStat(result.stat);
     pushLogs([
       mkLog(`[특수] ${STAT_LABEL[result.stat]} — 주사위 없이 대성공. SAN +1 회복.`, 'level'),
-      mkLog(`실전을 겪으며 ${STAT_LABEL[result.stat]} 경험치 +1`, 'system'),
+      ...newLogs,
     ]);
   };
 
+  const handleCalm = (choice: Choice) => {
+    if (state.phase !== 'event') return;
+    const { state: next, result, logs: newLogs } = applyCalmChoice({ state, choice });
+    const withResult: GameState = {
+      ...next,
+      phase: 'result',
+      lastRoll: result,
+      resultNarrative: result.text,
+    };
+    setState(withResult);
+    pushLogs([mkLog('평범한 손님을 응대했다.', 'good'), ...newLogs]);
+  };
+
   const handleContinue = () => {
+    const currentEvent = getEvent(state.currentEventId);
+    // 이벤트를 무사히 넘겼다면 연결된 수칙 해금
+    const wasSuccess = state.lastRoll?.success !== false;
+    if (currentEvent && wasSuccess) {
+      grantRules(ruleUnlocksForEvent(currentEvent));
+    }
+
     setState((prev) => {
       const advanced = advanceAfterResult(prev, rngRef.current);
       if (advanced.phase === 'maintenance') {
@@ -213,12 +276,32 @@ export default function App() {
     setAlloc({ observation: 0, response: 0, persuasion: 0 });
   };
 
+  const handleResetRules = () => {
+    setUnlockedRules(resetUnlockedRules());
+    pushLogs([mkLog('수칙 기록을 초기화했다. (1번 수칙만 남음)', 'system')]);
+  };
+
+  // ── 수칙 도감 파생값 ───────────────────────────────────────────────────
+  const ruleEntries = useMemo(() => buildRuleEntries(unlockedRules), [unlockedRules]);
+  const unlockedCnt = useMemo(() => countUnlocked(unlockedRules), [unlockedRules]);
+
+  const rulesModal = (
+    <RulesModal
+      open={rulesOpen}
+      onClose={() => setRulesOpen(false)}
+      entries={ruleEntries}
+      unlockedCount={unlockedCnt}
+      totalCount={TOTAL_RULES}
+      onReset={handleResetRules}
+    />
+  );
+
   // ── 화면 분기 ───────────────────────────────────────────────────────────
   if (state.phase === 'setup') {
     return (
       <>
         <SetupScreen onStart={handleSetupStart} />
-        <RulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
+        {rulesModal}
       </>
     );
   }
@@ -231,8 +314,10 @@ export default function App() {
           onStart={handleBeginShift}
           onOpenRules={() => setRulesOpen(true)}
           onBack={() => setState((s) => ({ ...s, phase: 'setup' }))}
+          ruleEntries={ruleEntries}
+          unlockedCount={unlockedCnt}
         />
-        <RulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
+        {rulesModal}
       </>
     );
   }
@@ -332,7 +417,7 @@ export default function App() {
                   심야 근무 수칙 메모
                 </span>
                 <span className="font-mono text-[9.5px] text-amber-200/40">
-                  클릭하여 열람 · ESC로 닫기
+                  해금 {unlockedCnt} / {TOTAL_RULES} · 클릭하여 열람
                 </span>
               </span>
               <span className="text-amber-200/30 transition group-hover:translate-x-0.5 group-hover:text-amber-200/60">
@@ -348,17 +433,22 @@ export default function App() {
             <div className="panel overflow-hidden">
               <div className="relative h-[220px] sm:h-[280px] lg:h-[300px]">
                 <StoreScene
-                  scene={event?.scene ?? (state.phase === 'maintenance' ? 'counter' : 'counter')}
+                  scene={event?.scene ?? 'counter'}
                   progress={progressRatio(state)}
                   showFigure={showFigure}
                   dread={state.phase === 'result' && state.lastRoll ? !state.lastRoll.success : false}
                 />
 
-                {/* 장면 오버레이 정보 */}
                 <div className="absolute left-3 top-3 flex flex-wrap items-center gap-1.5">
                   {event && (
                     <>
-                      <span className="rounded-md border border-fluor-400/30 bg-black/60 px-2 py-1 font-mono text-[9.5px] uppercase tracking-widest text-fluor-300 backdrop-blur">
+                      <span
+                        className={`rounded-md border px-2 py-1 font-mono text-[9.5px] uppercase tracking-widest backdrop-blur ${
+                          event.calm
+                            ? 'border-emerald-400/40 bg-black/60 text-emerald-300'
+                            : 'border-fluor-400/30 bg-black/60 text-fluor-300'
+                        }`}
+                      >
                         {event.tag}
                       </span>
                       <span className="rounded-md border border-white/10 bg-black/50 px-2 py-1 font-mono text-[9.5px] tracking-widest text-slate-400 backdrop-blur">
@@ -399,6 +489,7 @@ export default function App() {
                 pendingChoice={pendingChoice}
                 onGeneral={handleGeneral}
                 onSpecial={handleSpecial}
+                onCalm={handleCalm}
                 onDiceSettle={handleDiceSettle}
                 onContinue={handleContinue}
               />
@@ -418,7 +509,7 @@ export default function App() {
       {/* 토스트 */}
       <ToastStack logs={logs} maintenance={justMaintenance} />
 
-      <RulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
+      {rulesModal}
       {state.phase === 'maintenance' && (
         <MaintenanceModal state={state} onChoose={handleMaintenance} />
       )}
@@ -427,7 +518,7 @@ export default function App() {
 }
 
 // ---------------------------------------------------------------------------
-// 상단 시각/진행 바
+// 상단 시각 바
 // ---------------------------------------------------------------------------
 function TopBar({ state }: { state: GameState }) {
   return (
@@ -462,6 +553,7 @@ function TopBar({ state }: { state: GameState }) {
 // ---------------------------------------------------------------------------
 function StatusBar({ state }: { state: GameState }) {
   const pct = progressRatio(state) * 100;
+  const mt = turnsUntilMaintenance(state);
   return (
     <div className="panel flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5">
       <div className="flex items-baseline gap-2">
@@ -484,23 +576,16 @@ function StatusBar({ state }: { state: GameState }) {
         <span className="font-mono text-[11px] text-slate-400">{remainingText(state)}</span>
       </div>
 
-      {(() => {
-        const t = turnsUntilMaintenance(state);
-        if (t === null) return (
-          <div className="hidden items-baseline gap-2 sm:flex">
-            <span className="panel-label">다음 정비</span>
-            <span className="font-mono text-[11px] text-slate-500">— 교대까지 없음</span>
-          </div>
-        );
-        return (
-          <div className="hidden items-baseline gap-2 sm:flex">
-            <span className="panel-label">다음 정비</span>
-            <span className="rounded border border-amber-300/20 bg-amber-400/5 px-1.5 py-0.5 font-mono text-[10px] text-amber-200/70">
-              {t}턴 뒤
-            </span>
-          </div>
-        );
-      })()}
+      <div className="hidden items-baseline gap-2 sm:flex">
+        <span className="panel-label">다음 정비</span>
+        {mt === null ? (
+          <span className="font-mono text-[11px] text-slate-500">— 교대까지 없음</span>
+        ) : (
+          <span className="rounded border border-amber-300/20 bg-amber-400/5 px-1.5 py-0.5 font-mono text-[10px] text-amber-200/70">
+            {mt}턴 뒤
+          </span>
+        )}
+      </div>
 
       <div className="ml-auto flex min-w-[140px] flex-1 items-center gap-2 sm:flex-none sm:basis-52">
         <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-black/60">
@@ -518,7 +603,7 @@ function StatusBar({ state }: { state: GameState }) {
 }
 
 // ---------------------------------------------------------------------------
-// 서사 렌더링
+// 서사 렌더링 — 단서는 본문 안에서 인라인으로 붉게 빛납니다
 // ---------------------------------------------------------------------------
 function NarrativeView({
   state,
@@ -529,13 +614,16 @@ function NarrativeView({
 }) {
   if (state.phase === 'result' && state.lastRoll) {
     const r = state.lastRoll;
+    const resource = costResourceOf(r.stat);
     return (
       <div className="animate-fade-up">
         <div
           className={`mb-2 flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 ${
-            r.success
+            r.roll === 0
               ? 'border-emerald-400/30 bg-emerald-400/10'
-              : 'border-rose-400/30 bg-rose-400/10'
+              : r.success
+                ? 'border-emerald-400/30 bg-emerald-400/10'
+                : 'border-rose-400/30 bg-rose-400/10'
           }`}
         >
           <span
@@ -543,10 +631,12 @@ function NarrativeView({
               r.success ? 'text-emerald-300' : 'text-rose-300'
             }`}
           >
-            {r.success ? '판정 성공' : '판정 실패'}
+            {r.roll === 0 ? '응대 완료' : r.success ? '판정 성공' : '판정 실패'}
           </span>
           <span className="font-mono text-[10px] text-slate-400">
-            [{STAT_LABEL[r.stat]}] d20 {r.roll} / 목표 {r.target} 이상
+            {r.roll === 0
+              ? '평범한 손님'
+              : `[${STAT_LABEL[r.stat]}] ${r.roll} · ${GAUGE_KO[resource]}`}
           </span>
           <span className="ml-auto flex gap-2 font-mono text-[10px]">
             {r.deltaHp !== 0 && (
@@ -569,12 +659,25 @@ function NarrativeView({
           speed={14}
           className="screen-text text-[13.5px] text-slate-300"
         />
-        {r.revealedClue && event && !isClueAutoRevealed(state.stats.observation) && (
-          <div className="mt-3 rounded-lg border border-amber-300/30 bg-amber-400/10 p-2.5">
-            <p className="mb-1 font-mono text-[9.5px] uppercase tracking-widest text-amber-300/70">
-              hidden clue revealed
+
+        {/*
+          요구사항 1: 판정 성공으로 단서가 드러나면, 본문 속 해당 문구가
+          그 자리에서 붉게 빛나야 합니다. 그래서 결과 화면에서도
+          이벤트 본문을 함께 보여 줍니다.
+        */}
+        {event && !event.calm && event.hasClue && (
+          <div className="mt-3 border-t border-white/5 pt-3">
+            <p className="mb-1.5 font-mono text-[9px] uppercase tracking-[0.22em] text-slate-600">
+              {state.clueRevealed ? '◈ 단서가 드러난 본문' : 'event log'}
             </p>
-            <p className="text-[12.5px] leading-relaxed text-amber-100/90">{event.clue}</p>
+            <Typewriter
+              key={`body-${event.id}-${state.clueRevealed ? 'lit' : 'dim'}`}
+              text={stripClueMarkers(event.description)}
+              segments={parseClueSegments(event.description)}
+              activeClues={activeClues(event, state.stats.observation, state.clueRevealed)}
+              speed={8}
+              className="screen-text text-[12.5px] text-slate-400"
+            />
           </div>
         )}
       </div>
@@ -585,36 +688,26 @@ function NarrativeView({
     return <p className="text-[13px] text-slate-500">잠시 후 근무가 시작됩니다…</p>;
   }
 
+  const segments = parseClueSegments(event.description);
+  const clues = activeClues(event, state.stats.observation, state.clueRevealed);
+
   return (
     <div>
       <Typewriter
         key={event.id}
-        text={event.description}
+        text={stripClueMarkers(event.description)}
+        segments={segments}
+        activeClues={clues}
         speed={13}
         className="screen-text text-[13.5px] text-slate-300"
       />
 
-      {isClueAutoRevealed(state.stats.observation) ? (
-        <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/[0.07] p-2.5">
-          <p className="mb-1 font-mono text-[9.5px] uppercase tracking-widest text-red-400/60">
-            observation {state.stats.observation} — clue detected
-          </p>
-          <p className="text-red-500 font-bold text-[12.5px] leading-relaxed">{event.autoClue}</p>
-        </div>
-      ) : state.clueRevealed ? (
-        <div className="mt-3 rounded-lg border border-amber-300/30 bg-amber-400/10 p-2.5">
-          <p className="mb-1 font-mono text-[9.5px] uppercase tracking-widest text-amber-300/70">
-            clue revealed
-          </p>
-          <p className="text-[12.5px] leading-relaxed text-amber-100/90">{event.clue}</p>
-        </div>
-      ) : (
-        <div className="mt-3 flex items-center gap-2 rounded-lg border border-white/5 bg-black/30 px-2.5 py-2">
-          <span className="animate-pulse font-mono text-[11px] text-slate-600">◌</span>
-          <p className="font-mono text-[10px] leading-relaxed text-slate-500">
-            단서가 흐릿하다 — [관찰] 판정으로 숨겨진 단서를 확인할 수 있다
-          </p>
-        </div>
+      {!event.calm && !isClueAutoRevealed(state.stats.observation) && event.hasClue && (
+        <p className="mt-2.5 font-mono text-[9.5px] leading-relaxed text-slate-600">
+          {state.clueRevealed
+            ? '◈ 드러난 단서가 본문에서 붉게 빛나고 있다'
+            : '◌ 단서가 흐릿하다 — [관찰] 판정으로 숨겨진 단서를 확인할 수 있다'}
+        </p>
       )}
     </div>
   );
@@ -631,6 +724,7 @@ function ActionArea({
   pendingChoice,
   onGeneral,
   onSpecial,
+  onCalm,
   onDiceSettle,
   onContinue,
 }: {
@@ -641,6 +735,7 @@ function ActionArea({
   pendingChoice: Choice | null;
   onGeneral: (c: Choice) => void;
   onSpecial: (c: Choice) => void;
+  onCalm: (c: Choice) => void;
   onDiceSettle: (roll: number) => void;
   onContinue: () => void;
 }) {
@@ -659,23 +754,23 @@ function ActionArea({
         key={rollingKey}
         stat={pendingChoice.stat ?? 'observation'}
         target={pendingChoice.difficulty?.target ?? 11}
-        difficultyLabel={pendingChoice.difficulty?.label ?? 'd20 11 이상'}
+        difficultyLabel={`${STAT_LABEL[pendingChoice.stat ?? 'observation']} 판정`}
         onSettle={onDiceSettle}
       />
     );
   }
 
   if (state.phase === 'result') {
+    const resource = state.lastRoll ? costResourceOf(state.lastRoll.stat) : 'san';
     return (
       <div className="animate-fade-up">
         <div className="mb-3 flex items-center justify-between">
           <p className="panel-label">판정 기록</p>
-          {state.lastRoll && (
-            <span className="font-mono text-[10px] text-slate-500">
-              성공 확률 {difficultyPercent({ target: state.lastRoll.target, label: '' })}% · 보정
-              없음
-            </span>
-          )}
+          <span className="font-mono text-[10px] text-slate-500">
+            {state.lastRoll?.roll === 0
+              ? '판정 없음 · 응대 보상'
+              : `이번 행동 · ${GAUGE_KO[resource]} 소모`}
+          </span>
         </div>
         <div className="grid gap-2 sm:grid-cols-3">
           <div className="rounded-lg border border-white/5 bg-black/30 p-2.5">
@@ -716,7 +811,31 @@ function ActionArea({
     return <p className="font-mono text-[11px] text-slate-600">선택지를 준비하는 중…</p>;
   }
 
-  const clueAction = shouldShowClueAction(state, event) ? event.generalChoices.find((c) => c.stat === 'observation') : undefined;
+  // ── 정상 손님 이벤트 ───────────────────────────────────────────────────
+  if (event.calm) {
+    return (
+      <div>
+        <div className="mb-3 flex items-center justify-between">
+          <p className="panel-label">손님 응대</p>
+          <span className="font-mono text-[9.5px] text-emerald-300/60">
+            판정 없음 · 회복 보상
+          </span>
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {event.generalChoices.map((c) => (
+            <ChoiceButton key={c.id} choice={c} onClick={() => onCalm(c)} disabled={rolling} />
+          ))}
+        </div>
+        <p className="mt-3 text-center font-mono text-[9.5px] leading-relaxed text-slate-500">
+          평범한 손님이다. 주사위 없이 응대하고, 소소한 체력·정신력 회복을 얻는다.
+        </p>
+      </div>
+    );
+  }
+
+  const clueAction = shouldShowClueAction(state, event)
+    ? event.generalChoices.find((c) => c.stat === 'observation')
+    : undefined;
   const otherGenerals = event.generalChoices.filter((c) => c !== clueAction);
 
   return (
@@ -738,44 +857,37 @@ function ActionArea({
         {otherGenerals.map((c) => (
           <ChoiceButton key={c.id} choice={c} onClick={() => onGeneral(c)} disabled={rolling} />
         ))}
-        {state.clueRevealed && !isClueAutoRevealed(state.stats.observation) && (
-          <div className="rounded-xl border border-amber-300/20 bg-amber-400/[0.06] p-2.5 sm:col-span-2">
-            <p className="font-mono text-[9.5px] uppercase tracking-widest text-amber-300/60">
-              clue revealed
-            </p>
-            <p className="mt-1 text-[12px] leading-relaxed text-amber-100/80">{event.clue}</p>
-          </div>
-        )}
 
-        {state.availableSpecial.response && (
+        {state.availableSpecial.response && event.responseSpecial && (
           <ChoiceButton
             choice={event.responseSpecial}
-            onClick={() => onSpecial(event.responseSpecial)}
+            onClick={() => onSpecial(event.responseSpecial!)}
             chance={responseChance}
             disabled={rolling}
           />
         )}
-        {state.availableSpecial.persuasion && (
+        {state.availableSpecial.persuasion && event.persuasionSpecial && (
           <ChoiceButton
             choice={event.persuasionSpecial}
-            onClick={() => onSpecial(event.persuasionSpecial)}
+            onClick={() => onSpecial(event.persuasionSpecial!)}
             chance={persuasionChance}
             disabled={rolling}
           />
         )}
 
         {!state.availableSpecial.response && !state.availableSpecial.persuasion && (
-          <div className="sm:col-span-2 rounded-xl border border-dashed border-white/10 bg-black/20 p-2.5">
+          <div className="rounded-xl border border-dashed border-white/10 bg-black/20 p-2.5 sm:col-span-2">
             <p className="font-mono text-[10px] leading-relaxed text-slate-500">
               이번 상황에는 특수 선택지가 떠오르지 않았다. (대응 {responseChance}% / 화술{' '}
-              {persuasionChance}% 확률 미발동)
+              {persuasionChance}%)
             </p>
           </div>
         )}
       </div>
 
       <p className="mt-3 text-center font-mono text-[9.5px] leading-relaxed text-slate-500">
-        일반 판정은 d20 눈금만으로 결정됩니다(스탯 보정 없음). 성공해도 SAN −1, 실패하면 HP −1.
+        일반 판정은 d20 눈금만으로 결정됩니다(스탯 보정 없음). 육체 행동은 체력이, 정신·대화
+        행동은 정신력이 소모됩니다.
       </p>
     </div>
   );

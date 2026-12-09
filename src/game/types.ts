@@ -32,18 +32,21 @@ export type ChoiceKind =
   | 'persuasion' // [화술] 일반 판정
   | 'special-response' // [대응 - 특수] 즉시 대성공
   | 'special-persuasion' // [화술 - 특수] 즉시 대성공
-  | 'flee'; // 도망/회피 등 기타 (사용하지 않는 경우도 있음)
+  | 'calm'; // 정상 손님 응대 (주사위 없음, 즉시 해결)
 
 /** 선택지 타입 */
-export type ChoiceType = 'general' | 'special';
+export type ChoiceType = 'general' | 'special' | 'calm';
 
 /** 판정 난이도 (d20 목표치, "이상 성공") */
 export interface Difficulty {
   /** 목표 눈금. d20 >= target 이면 성공 */
   target: number;
-  /** 화면에 보여줄 난이도 라벨 */
-  label: string;
+  /** 난이도 등급 키 */
+  tier: DifficultyTier;
 }
+
+/** 난이도 등급 */
+export type DifficultyTier = 'easy' | 'normal' | 'hard' | 'brutal';
 
 /** 스탯 성장/판정 결과에 따른 효과 */
 export interface Effects {
@@ -68,7 +71,7 @@ export interface Choice {
   successText: string;
   /** 판정 실패 시 서사 */
   failText: string;
-  /** 성공 시 추가 효과 (기본: SAN +? 은 엔진 규칙 적용) */
+  /** 성공 시 추가 효과 */
   successEffects?: Effects;
   /** 실패 시 추가 피해 */
   failEffects?: Effects;
@@ -83,24 +86,31 @@ export interface GameEvent {
   title: string;
   /** 손님/현상 유형 태그 */
   tag: string;
-  /** 이벤트 지문 */
+  /**
+   * 이벤트 본문.
+   * `[[강조할 단서]]` 문법으로 관찰 단서를 표시합니다.
+   * 관찰 0~2: 마커만 숨기고 일반 텍스트로 출력 (판정 성공 시 붉게 빛남)
+   * 관찰 3+: 이벤트 등장 즉시 붉게 빛남
+   */
   description: string;
-  /** 관찰 저스탯(0~2)일 때 숨겨진 단서 (관찰 판정 성공 시 공개) */
-  clue: string;
-  /** 관찰 판정 실패 시 조우하는 괴이 묘사 */
-  clueFailText: string;
-  /** 관찰 고스탯(3+)일 때 지문에 자동 삽입되는 붉은 강조 단서 */
-  autoClue: string;
-  /** 일반 선택지 목록 (대응/화술 판정) */
+  /** 이 이벤트를 무사히 넘겼을 때 해금되는 수칙 인덱스 (0-based) */
+  unlocks: number[];
+  /** 일반 선택지 목록 (관찰/대응/화술) */
   generalChoices: Choice[];
-  /** [대응 - 특수] 긴급 회피 (없는 이벤트도 있음) */
-  responseSpecial: Choice;
-  /** [화술 - 특수] 기만/설득 (없는 이벤트도 있음) */
-  persuasionSpecial: Choice;
+  /** [대응 - 특수] 긴급 회피 (없으면 null) */
+  responseSpecial: Choice | null;
+  /** [화술 - 특수] 기만/설득 (없으면 null) */
+  persuasionSpecial: Choice | null;
   /** SVG 비주얼 장면 키 */
   scene: SceneKey;
   /** 실패했을 때의 심리 묘사 (판정 실패 시 뒤에 붙음) */
   dreadText?: string;
+  /** 평범한 정상 손님 이벤트 여부 */
+  calm: boolean;
+  /** 정상 손님 응대 보상 */
+  reward?: Effects;
+  /** 본문에 관찰 단서([[ ]])가 존재하는지 */
+  hasClue: boolean;
 }
 
 /** 중앙 패널 SVG 장면 종류 */
@@ -175,6 +185,8 @@ export interface Ending {
   paragraphs: string[];
   /** 배드엔딩 여부 */
   bad: boolean;
+  /** 엔딩을 맞이하면 해금되는 수칙 인덱스 (0-based) */
+  unlocks: number[];
 }
 
 /** 주사위 굴림 애니메이션 상태 */
@@ -207,7 +219,10 @@ export interface GameState {
   stats: Record<StatKey, number>;
   /** 실전 경험치: 각 스탯 성공 누적 (0 ~ 3) */
   exp: Record<StatKey, number>;
-  /** 강화 각오(아이템) etc. — 규칙 확장용 */
+  /** 이번 판 근무에서 진행할 이벤트 큐 (중복 없이 셔플된 18개) */
+  runQueue: string[];
+  /** 큐에서 현재 진행 위치 */
+  queueIndex: number;
   /** 현재 진행중인 이벤트 */
   currentEventId: string | null;
   /** 관찰 저스탯일 때 단서 공개 여부 */
@@ -226,8 +241,6 @@ export interface GameState {
   resolvedEvents: { id: string; title: string; success: boolean }[];
   /** 엔딩 */
   ending: Ending | null;
-  /** 등장한 이벤트 id (중복 방지) */
-  seenEventIds: string[];
   /** 누적 통계 */
   totals: {
     successes: number;
@@ -242,12 +255,55 @@ export interface GameState {
   seed: number;
 }
 
-/** 주사위 판정 요청 파라미터 */
-export interface DifficultyTier {
-  target: number;
-  label: string;
-  tag: string;
-}
-
 /** 이벤트 난이도 등급 */
 export type EventTier = 'mild' | 'normal' | 'dark' | 'nightmare';
+
+// ============================================================================
+// 이벤트 작성용 스펙 타입 (data.ts에서 직접 사용)
+// ============================================================================
+
+/** 작성용 선택지 스펙 */
+export interface ChoiceSpec {
+  stat: StatKey;
+  label: string;
+  /** 판정 성공 시 서사 */
+  success: string;
+  /** 판정 실패 시 서사 (정상 손님 이벤트에서는 생략 가능) */
+  fail?: string;
+  /** 난이도 등급 (생략 시 normal) */
+  difficulty?: DifficultyTier;
+  successEffects?: Effects;
+  failEffects?: Effects;
+}
+
+/** 작성용 특수 선택지 스펙 */
+export interface SpecialSpec {
+  label: string;
+  text: string;
+}
+
+/** 작성용 이벤트 스펙 — data.ts의 EVENT_SPECS에 추가하는 객체 */
+export interface EventSpec {
+  id: string;
+  title: string;
+  tag: string;
+  scene: SceneKey;
+  /** 본문. 단서는 [[ ]] 로 감쌉니다. */
+  text: string;
+  /** 무사히 넘겼을 때 해금할 수칙 인덱스 (0-based) */
+  unlocks?: number[];
+  /** 평범한 정상 손님 이벤트 여부 */
+  calm?: boolean;
+  /** 정상 손님 응대 보상 */
+  reward?: Effects;
+  choices: ChoiceSpec[];
+  responseSpecial?: SpecialSpec;
+  persuasionSpecial?: SpecialSpec;
+  dreadText?: string;
+}
+
+/** 본문 파싱 결과 조각 ([[단서]] 강조 여부 포함) */
+export interface TextSegment {
+  text: string;
+  clue: boolean;
+}
